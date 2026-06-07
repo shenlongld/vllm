@@ -111,3 +111,39 @@ Co-authored-by: Claude
 Co-authored-by: gemini-code-assist
 Signed-off-by: Your Name <your.email@example.com>
 ```
+
+---
+
+## Cursor Cloud specific instructions
+
+### Hardware in this environment
+
+Cloud Agent VMs may have **no NVIDIA GPU**. Use the **CPU precompiled editable install** (AVX512 x86):
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+source .venv/bin/activate
+VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_VARIANT=cpu VLLM_TARGET_DEVICE=cpu uv pip install -e . --torch-backend cpu
+```
+
+Install `libtcmalloc-minimal4` once per VM (`sudo apt-get install -y libtcmalloc-minimal4`) and set `LD_PRELOAD` before running inference (see [CPU install docs](docs/getting_started/installation/cpu.x86.inc.md)):
+
+```bash
+export LD_PRELOAD="/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4:$(python -c 'import glob; print(glob.glob(".venv/lib/libiomp5.so")[0])'):${LD_PRELOAD}"
+```
+
+### Running vLLM
+
+- **Offline inference:** `python examples/basic/offline_inference/basic.py` (uses `facebook/opt-125m`).
+- **OpenAI server:** `vllm serve facebook/opt-125m --host 127.0.0.1 --port 8000` — use `/v1/completions` (OPT has no chat template).
+- **Long-running servers:** use tmux (`tmux -f /exec-daemon/tmux.portal.conf new-session -d -s vllm-serve ...`).
+
+### Tests and lint
+
+- `requirements/test.txt` pins CUDA PyTorch and **conflicts** with the CPU install; use `uv pip install pytest pytest-asyncio tblib` plus targeted deps as needed.
+- Run CPU unit tests: `pytest tests/models/test_utils.py -v` or `-m cpu_test` on specific paths.
+- `pre-commit run ruff-check --all-files` may auto-fix `vllm/config/vllm.py`; prefer `--files <paths>` for staged/subset checks.
+
+### pre-commit hooks
+
+If `pre-commit install` fails with `core.hooksPath` set, run `git config --unset-all core.hooksPath` once, then reinstall hooks.
