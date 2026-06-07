@@ -70,7 +70,7 @@ beta = sigmoid(b)
 
 因此在实现 FlashQLA 时要特别确认外部库的 `g` 参数语义：它是期望 log gate，
 还是已经 `exp` 过的 gate。当前 vLLM 的 FLA path 传入的是 `g` 本身，而
-FlashInfer GDN wrapper 会对 `g` 做 `exp(g)` 后再调用 FlashInfer。
+FlashInfer GDN 适配层会对 `g` 做 `exp(g)` 后再交给 FlashInfer kernel。
 FlashQLA README 表示其高层 API 与 FLA 风格一致，最自然的接法是先按 FLA
 语义传入 `g`，并用数值测试确认。
 
@@ -109,9 +109,10 @@ FlashQLA 针对这些问题做三类优化：
    而是围绕关键阶段做融合，并用 warpgroup specialization 重叠数据搬运、
    Tensor Core 计算和 CUDA Core 计算。
 
-## 4. FlashQLA API 与 vLLM 当前张量是否匹配
+## 4. FlashQLA 与 vLLM 的张量语义契约
 
-FlashQLA README 的高层 API：
+FlashQLA README 的高层 API 在这里仅作为 **shape contract** 参考，不是建议在
+模型代码里直接堆调用逻辑。源码改造时真正要对齐的是 q/k/v/g/beta/state 的语义：
 
 ```python
 from flash_qla import chunk_gated_delta_rule
@@ -145,7 +146,7 @@ non_spec_query_start_loc: cu_seqlens
 实际接入时必须验证 `initial_state` 的最后两个维度顺序。FlashQLA README 写作
 `[B, H_v, K, V]`，而 vLLM 当前 state 形状由
 `MambaStateShapeCalculator.gated_delta_net_state_shape()` 和 FLA kernel 约定决定。
-如果二者顺序不同，需要在 wrapper 中用 view/transpose 适配，并保证写回
+如果二者顺序不同，需要在 state layout adapter 中用 view/transpose 适配，并保证写回
 `ssm_state` 的 layout 不变。
 
 ## 5. 当前 vLLM Qwen3.5 的 GDN kernel 选择
@@ -187,7 +188,297 @@ vllm_config.additional_config["gdn_prefill_backend"]
 - `triton`：走 vLLM 内置 FLA/Triton path。
 - `auto`：当前倾向在 SM90 上用 FlashInfer，否则用 Triton/FLA。
 
-## 6. 推荐集成方式：新增 GDN prefill backend
+## 6. 源码级改造原则：只替换 GDN chunked prefill stage
+
+如果从源代码原理层面看，FlashQLA 接入不应该理解为“在某处调用一次
+`flash_qla.chunk_gated_delta_rule`”。更准确的改造目标是：把 vLLM 当前
+Qwen3.5 GDN core 分成稳定的五个 stage，然后只替换第四个 stage。
+
+当前 `Qwen3NextGatedDeltaNet._forward_core()` 的真实计算边界是：
+
+```text
+stage 0: Qwen3_5GatedDeltaNet.forward()
+         in_proj_qkvz / in_proj_ba
+         -> mixed_qkv, z, b, a
+
+stage 1: causal conv1d
+         mixed_qkv -> conv 后的 q/k/v
+         同时更新 conv_state
+
+stage 2: rearrange q/k/v
+         mixed_qkv_non_spec -> query_non_spec/key_non_spec/value_non_spec
+
+stage 3: GDN gate
+         a, b, A_log, dt_bias -> g_non_spec, beta_non_spec
+
+stage 4: GDN chunked prefill
+         query/key/value/g/beta/initial_state/cu_seqlens
+         -> core_attn_out_non_spec, final_state
+
+stage 5: state 写回和输出合并
+         final_state -> ssm_state
+         core_attn_out_non_spec -> core_attn_out
+```
+
+FlashQLA 应该替换的是 **stage 4**。不要在第一版里改：
+
+- Qwen3.5 checkpoint 投影布局。
+- `Qwen3_5GatedDeltaNet.forward()` 的三段结构。
+- `torch.ops.vllm.gdn_attention_core` 这个 custom op 边界。
+- `GDNAttentionMetadataBuilder` 的 prefill/decode/spec decode 分类。
+- causal conv1d 的状态更新。
+- decode 的 `fused_sigmoid_gating_delta_rule_update`。
+- sampler、scheduler、OutputProcessor。
+
+这样做的原因是：FlashQLA 优化的是 GDN chunked prefill 的并行 scan/reformulation
+kernel，而不是完整 Qwen3.5 layer。源代码里只有 stage 4 同时满足：
+
+1. 输入已经是 FlashQLA 需要的 q/k/v/g/beta。
+2. batch 已经由 `GDNAttentionMetadata` 切成 non-spec prefill 片段。
+3. 初始 recurrent state 已经从 `ssm_state` gather 出来。
+4. 返回的 final state 可以直接写回 `ssm_state`。
+
+### 6.1 先抽象 GDN prefill kernel，而不是把逻辑塞进模型类
+
+当前 `ChunkGatedDeltaRule` 同时承担三件事：
+
+1. 读取 `additional_config["gdn_prefill_backend"]`。
+2. 判断 FlashInfer/Triton 可用性。
+3. 调具体 kernel。
+
+如果要从源码结构上接 FlashQLA，建议把“GDN prefill kernel 选择”从
+`Qwen3NextGatedDeltaNet` 模型逻辑里抽出来，形成一个很薄的内部抽象，例如：
+
+```text
+vllm/model_executor/layers/gdn/prefill.py
+  GDNPrefillBackendName = Literal["auto", "triton", "flashinfer", "flashqla"]
+  GDNPrefillInputs
+  GDNPrefillKernel
+  TritonFLAPrefillKernel
+  FlashInferPrefillKernel
+  FlashQLAPrefillKernel
+  select_gdn_prefill_kernel(...)
+```
+
+其中 `GDNPrefillInputs` 不是为了包装 API，而是为了把源码里的语义固定下来：
+
+```text
+q:             [1, T, H_k, D_k]，conv 后、可选 L2 norm 前/后需明确
+k:             [1, T, H_k, D_k]
+v:             [1, T, H_v, D_v]
+log_gate:      [1, T, H_v]，当前 vLLM 的 g 是负值 log/decay 语义
+beta:          [1, T, H_v]
+initial_state: [B, H_v, D_v, D_k]，vLLM ssm_state 原生布局
+cu_seqlens:    non_spec_query_start_loc
+scale:         D_k ** -0.5
+```
+
+这个抽象的价值在于：后续所有 backend 都必须声明自己接受的是哪一种 gate 语义、
+哪一种 state layout、是否在 kernel 内做 q/k L2 norm。FlashQLA 的差异就不会
+散落在 `qwen3_next.py` 的模型代码里。
+
+### 6.2 源码里必须显式处理的三类语义差异
+
+#### 6.2.1 gate 语义：log gate 还是 exp gate
+
+当前 vLLM 的 `fused_gdn_gating()` 生成：
+
+```text
+g = -exp(A_log) * softplus(a + dt_bias)
+beta = sigmoid(b)
+```
+
+这个 `g` 更接近 log decay / negative decay 参数。现有源码里已经有一个信号：
+
+- FLA/Triton path：把 `g` 原样传给 `fla_chunk_gated_delta_rule`。
+- FlashInfer path：在 `fi_chunk_gated_delta_rule()` 中把 `g` 转成 `exp(g)`。
+
+因此源代码改造时不能只“换函数名”。需要在 `FlashQLAPrefillKernel` 中明确：
+
+```text
+if FlashQLA 语义 == FLA 语义:
+    flashqla_g = g
+elif FlashQLA 语义 == FlashInfer 语义:
+    flashqla_g = exp(g.float())
+else:
+    fail fast
+```
+
+这一步必须由数值测试决定，而不是从函数名猜测。测试应固定同一组 q/k/v/g/beta
+和 initial_state，比较 FLA/Triton 输出和 FlashQLA 输出，确认是否需要 `exp`。
+
+#### 6.2.2 state layout：vLLM 原生是 `[H_v, D_v, D_k]`
+
+`MambaStateShapeCalculator.gated_delta_net_state_shape()` 定义的 temporal state 是：
+
+```text
+(num_v_heads / tp, head_v_dim, head_k_dim)
+```
+
+也就是每个 sequence slot 的 `ssm_state` 逻辑布局为：
+
+```text
+[H_v, D_v, D_k]
+```
+
+而 FlashQLA README 示例写的是：
+
+```text
+initial_state: [B, H_v, K, V]
+```
+
+如果 FlashQLA 真的要求 `[H_v, D_k, D_v]`，源码里就需要在 stage 4 前后做布局适配：
+
+```text
+vllm_initial_state = ssm_state[indices]          # [B, H_v, D_v, D_k]
+flashqla_state = transpose_last2(vllm_initial_state)
+
+flashqla_out, flashqla_final_state = FlashQLA(...)
+
+vllm_final_state = transpose_last2(flashqla_final_state)
+ssm_state[indices] = vllm_final_state
+```
+
+但这个 transpose 可能引入额外 copy。更好的源码策略是：
+
+1. 先写一个 layout adapter，保证正确性。
+2. benchmark 后再决定是否在 FlashQLA kernel 侧支持 vLLM 原生 `[D_v, D_k]`
+   layout，避免 prefill 热路径多一次 transpose/copy。
+
+#### 6.2.3 q/k L2 norm：避免重复 normalize
+
+当前 `_forward_core()` 调用：
+
+```text
+self.chunk_gated_delta_rule(..., use_qk_l2norm_in_kernel=True)
+```
+
+也就是说，FLA path 预期 kernel 内部对 q/k 做 L2 normalize。FlashInfer 适配层
+目前会在 Python 侧调用 `l2norm_fwd(q)` 和 `l2norm_fwd(k)`，再进 FlashInfer。
+
+FlashQLA 接入时源码必须选一个明确策略：
+
+- 如果 FlashQLA kernel 内部包含 L2 norm：保持 `q/k` 原样传入。
+- 如果 FlashQLA kernel 不包含 L2 norm：在 `FlashQLAPrefillKernel` 中复用
+  `l2norm_fwd()`。
+- 不允许同时做两次 L2 norm。
+
+所以 `FlashQLAPrefillKernel` 的源代码里应该保留一个显式开关或断言，而不是把
+`use_qk_l2norm_in_kernel` 悄悄忽略。
+
+### 6.3 `_forward_core()` 的源码修改方式
+
+`_forward_core()` 中 stage 4 当前是：
+
+```text
+initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
+initial_state[~has_initial_state, ...] = 0
+core_attn_out_non_spec, last_recurrent_state = self.chunk_gated_delta_rule(...)
+ssm_state[non_spec_state_indices_tensor] = last_recurrent_state.to(ssm_state.dtype)
+```
+
+源码级改造后，这里仍然应该保持这个控制流，只把
+`self.chunk_gated_delta_rule` 的实现替换成 backend-neutral kernel object：
+
+```text
+initial_state = gather_vllm_ssm_state(...)
+initial_state = zero_missing_initial_state(initial_state, has_initial_state)
+
+core_attn_out_non_spec, final_state = self.gdn_prefill_kernel(
+    q=query_non_spec,
+    k=key_non_spec,
+    v=value_non_spec,
+    g=g_non_spec,
+    beta=beta_non_spec,
+    initial_state=initial_state,
+    cu_seqlens=non_spec_query_start_loc,
+    output_final_state=True,
+    semantic_context={
+        "state_layout": "vllm_hdv_dk",
+        "gate_semantics": "log_decay",
+        "qk_l2norm": "kernel",
+    },
+)
+
+ssm_state[non_spec_state_indices_tensor] = adapt_state_back(final_state)
+```
+
+这里的重点不是 `semantic_context` 这个具体名字，而是源码必须显式保存这三种
+语义，不能靠读者猜。
+
+### 6.4 `ChunkGatedDeltaRule` 应该从 CustomOp 变成 kernel selector 吗
+
+当前 `ChunkGatedDeltaRule` 继承 `CustomOp`。如果保持最小改动，可以继续沿用它，
+但建议把它的角色收敛为 selector：
+
+```text
+ChunkGatedDeltaRule
+  __init__:
+      self.kernel = select_gdn_prefill_kernel(...)
+
+  forward:
+      return self.kernel.forward(...)
+```
+
+这样 `Qwen3NextGatedDeltaNet` 不需要知道 FlashQLA、FlashInfer、FLA 的区别。
+
+如果未来 GDN 被更多模型复用，可以进一步把 `ChunkGatedDeltaRule` 移出
+`qwen3_next.py`，例如放到：
+
+```text
+vllm/model_executor/layers/gdn/chunked_prefill.py
+```
+
+这比把更多 backend 判断堆在 `qwen3_next.py` 里更可维护。
+
+### 6.5 为什么不改 `GDNAttentionMetadataBuilder`
+
+FlashQLA 不需要新的调度语义。它仍然使用：
+
+- `num_prefills`
+- `has_initial_state`
+- `non_spec_query_start_loc`
+- `non_spec_state_indices_tensor`
+- spec/non-spec token reorder
+
+这些已经由 `GDNAttentionMetadataBuilder` 产出。除非 FlashQLA 要求额外的
+block-level planning tensor，否则不应修改 metadata builder。第一版可以在
+FlashQLA kernel 内部根据 `cu_seqlens` 自己做 chunk planning。
+
+如果后续为了性能需要提前构造 TileLang plan，可以再给 `GDNAttentionMetadata`
+增加可选字段，例如：
+
+```text
+flashqla_chunk_plan: torch.Tensor | None
+flashqla_split_k: torch.Tensor | None
+```
+
+但这属于性能优化阶段，不是正确性接入的必要条件。
+
+### 6.6 为什么不改 decode
+
+FlashQLA 公开重点是 chunked prefill。当前 decode 在源码里走：
+
+```text
+fused_sigmoid_gating_delta_rule_update(...)
+```
+
+这个路径按 token 更新 `ssm_state`，并且有 packed non-spec decode fast path。
+把 decode 强行并入 FlashQLA prefill kernel 会破坏：
+
+- decode CUDA graph 捕获假设。
+- spec decode 的 state index 处理。
+- packed recurrent decode fast path。
+- 单 token latency。
+
+因此第一版源码原则是：
+
+```text
+prefill: 可选 FlashQLA
+decode: 保持现有 fused recurrent update
+```
+
+## 7. 推荐集成方式：新增 GDN prefill backend
 
 推荐实现目标：
 
@@ -212,7 +503,7 @@ FlashQLA 可用 -> FlashQLA
 为了保守，也可以先只支持显式 `flashqla`，不改变 `auto` 默认优先级，避免用户在
 未预期的环境中触发新的 TileLang/JIT 编译路径。
 
-### 6.1 为什么不做普通 AttentionBackend
+### 7.1 为什么不做普通 AttentionBackend
 
 vLLM 普通 `AttentionBackendEnum` 面向的是：
 
@@ -231,9 +522,9 @@ Attention.forward(q, k, v, kv_cache, attn_metadata)
 所以最小且贴合现有架构的改法是扩展 `ChunkGatedDeltaRule` 的 backend，而不是
 新增 `AttentionBackendEnum.FLASH_QLA`。
 
-## 7. 代码改造清单
+## 8. 代码改造清单
 
-### 7.1 CLI 和配置
+### 8.1 CLI 和配置
 
 文件：`vllm/engine/arg_utils.py`
 
@@ -263,53 +554,85 @@ choices=["auto", "flashinfer", "triton", "flashqla"]
 
 不过当前实现用 `None` 表示 auto，因此不一定需要新增 `auto` choice。
 
-### 7.2 FlashQLA wrapper
+### 8.2 FlashQLAPrefillKernel 的源码职责
 
-文件：`vllm/model_executor/models/qwen3_next.py`
+建议不要把 FlashQLA 代码写成一个裸函数散落在 `qwen3_next.py`。源码上应该有一个
+清晰的 `FlashQLAPrefillKernel`，它只负责 **stage 4 的语义适配和 kernel 执行**。
 
-新增 wrapper，形态类似当前 `fi_chunk_gated_delta_rule()`：
+推荐文件位置：
 
-```python
-def flashqla_chunk_gated_delta_rule(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    initial_state: torch.Tensor,
-    output_final_state: bool,
-    cu_seqlens: torch.LongTensor | None = None,
-    use_qk_l2norm_in_kernel: bool = True,
-):
-    from flash_qla import chunk_gated_delta_rule as chunk_gated_delta_rule_flashqla
-
-    if not use_qk_l2norm_in_kernel:
-        # 如果 FlashQLA 只支持 kernel 内 L2 norm，需要在这里明确报错；
-        # 如果支持原始 q/k，则按 API 参数透传。
-        ...
-
-    return chunk_gated_delta_rule_flashqla(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        scale=q.shape[-1] ** -0.5,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        cu_seqlens=cu_seqlens,
-    )
+```text
+vllm/model_executor/layers/gdn/prefill.py
 ```
 
-需要在真实实现中处理：
+或在第一版为了减少文件移动，先放在 `qwen3_next.py`，但类边界仍按下面设计。
 
-- `initial_state` layout 是否和 FlashQLA 一致。
-- FlashQLA 返回的 `final_state` dtype/layout 是否可直接写回 `ssm_state`。
-- q/k L2 norm 是由 FlashQLA 内部完成，还是需要复用 `l2norm_fwd()`。
-- `g` 是否要 `exp(g)`。
-- `output_final_state=False` 时返回值是否和当前 FLA path 一致。
+`FlashQLAPrefillKernel` 至少要承担以下职责：
 
-### 7.3 可用性检测
+```text
+FlashQLAPrefillKernel.forward(inputs):
+    1. validate_platform()
+       - CUDA
+       - SM90+
+       - flash_qla import 成功
+       - 必要时校验 CUDA/PyTorch 版本
+
+    2. canonicalize_qk()
+       - 判断 FlashQLA 是否已经在 kernel 内做 L2 norm
+       - 如果没有，复用 l2norm_fwd(q/k)
+       - 禁止重复 normalize
+
+    3. canonicalize_gate()
+       - vLLM g 是 log/negative-decay 语义
+       - 根据 FlashQLA 实际语义决定传 g 还是 exp(g)
+       - 这个分支必须由数值测试锁定
+
+    4. canonicalize_state_layout()
+       - vLLM ssm_state 是 [B, H_v, D_v, D_k]
+       - 如果 FlashQLA 要 [B, H_v, D_k, D_v]，在这里转置
+       - 返回 final_state 前转回 vLLM 原生 layout
+
+    5. run_flashqla_prefill()
+       - 只执行 GDN chunked prefill
+       - 不碰 conv_state
+       - 不碰 decode recurrent update
+       - 不碰 core_attn_out 的最终 merge 逻辑
+
+    6. normalize_return_protocol()
+       - 始终返回 (output, final_state)
+       - output shape 要和 FLA path 一致
+       - final_state dtype/layout 要能写回 ssm_state
+```
+
+也就是说，外部 FlashQLA 函数调用只是第 5 步。真正的源码改造重点是前后四个
+语义桥接步骤。
+
+一个更接近源码设计的伪结构是：
+
+```text
+class FlashQLAPrefillKernel:
+    name = "flashqla"
+
+    def __init__(self, qk_norm_mode, gate_mode, state_layout):
+        self.qk_norm_mode = qk_norm_mode
+        self.gate_mode = gate_mode
+        self.state_layout = state_layout
+
+    def forward(self, inputs):
+        q, k = self._adapt_qk_norm(inputs.q, inputs.k)
+        gate = self._adapt_gate(inputs.g)
+        state = self._adapt_state_to_flashqla(inputs.initial_state)
+
+        output, final_state = self._run(q, k, inputs.v, gate, inputs.beta, state)
+
+        final_state = self._adapt_state_to_vllm(final_state)
+        return output, final_state
+```
+
+其中 `_run()` 才是具体调用 FlashQLA kernel 的地方。其余方法是为了保证 vLLM
+源码的状态语义不被外部 kernel 反向污染。
+
+### 8.3 可用性检测
 
 建议新增轻量 helper：
 
@@ -335,7 +658,7 @@ torch.__version__ >= "2.8"
 
 版本字符串比较要使用 `packaging.version.parse`，不要用普通字符串比较。
 
-### 7.4 ChunkGatedDeltaRule 后端选择
+### 8.4 ChunkGatedDeltaRule 后端选择
 
 当前 `ChunkGatedDeltaRule.__init__()` 中：
 
@@ -361,25 +684,23 @@ backend == "auto":
     等测试覆盖和依赖环境稳定后，可改为 FlashQLA > FlashInfer > Triton。
 ```
 
-实现后可得到：
+实现后 `ChunkGatedDeltaRule` 不需要暴露 backend-specific `forward_*()` 这类模型侧分支，
+而是持有一个统一 kernel：
 
-```python
-if use_flashqla:
-    self._forward_method = self.forward_flashqla
-elif use_flashinfer:
-    self._forward_method = self.forward_cuda
-else:
-    self._forward_method = self.forward_native
+```text
+class ChunkGatedDeltaRule(CustomOp):
+    def __init__(self):
+        self.kernel = select_gdn_prefill_kernel(vllm_config)
+
+    def forward(self, ...):
+        inputs = GDNPrefillInputs(...)
+        return self.kernel.forward(inputs)
 ```
 
-并新增：
+这样 `_forward_core()` 和 Qwen3.5/Qwen3Next 模型类都不直接感知 FlashQLA 的
+gate/layout/qk-norm 细节。
 
-```python
-def forward_flashqla(...):
-    return flashqla_chunk_gated_delta_rule(...)
-```
-
-### 7.5 warmup 和 JIT 编译
+### 8.5 warmup 和 JIT 编译
 
 `Qwen3NextGatedDeltaNet._warmup_prefill_kernels()` 已经会在 profile 阶段用
 `T = 16, 32, 64` 的 dummy 张量调用 `self.chunk_gated_delta_rule()`，目的是在
@@ -395,7 +716,7 @@ Using FlashQLA GDN prefill kernel; first run may JIT-compile TileLang kernels.
 如果 FlashQLA 对不同 head 配置、TP 配置、chunk size 还有额外编译 key，warmup
 长度和张量形状需要覆盖 Qwen3.5 实际配置。
 
-### 7.6 dependency 管理
+### 8.6 dependency 管理
 
 不要把 FlashQLA 作为 vLLM 默认强依赖，建议做 optional dependency：
 
@@ -418,7 +739,7 @@ pip install vllm[flashqla]
 
 但实际是否能发布到 PyPI、包名是否稳定，需要以 FlashQLA 项目发布状态为准。
 
-## 8. 端到端数据路径：接入 FlashQLA 后
+## 9. 端到端数据路径：接入 FlashQLA 后
 
 接入后，Qwen3.5 linear attention prefill 路径应变成：
 
@@ -430,8 +751,8 @@ Qwen3_5DecoderLayer.forward()
           -> Qwen3NextGatedDeltaNet._forward_core()
               -> causal_conv1d_fn(...)
               -> fused_gdn_gating(...)
-              -> ChunkGatedDeltaRule.forward_flashqla()
-                  -> flash_qla.chunk_gated_delta_rule(...)
+              -> ChunkGatedDeltaRule.kernel.forward()
+                  -> FlashQLAPrefillKernel
               -> write final_state back to ssm_state
       -> RMSNormGated(core_attn_out, z)
       -> out_proj
@@ -446,7 +767,7 @@ fused_sigmoid_gating_delta_rule_update(...)
 除非 FlashQLA 后续提供专门 decode update kernel，否则不建议把 decode 也强行接到
 FlashQLA prefill API。
 
-## 9. 数值兼容性检查
+## 10. 数值兼容性检查
 
 FlashQLA 接入最容易出错的点：
 
@@ -460,12 +781,13 @@ FlashQLA 接入最容易出错的点：
 
 3. **q/k L2 norm**  
    vLLM 调用 `chunk_gated_delta_rule(..., use_qk_l2norm_in_kernel=True)`。
-   FlashQLA 如果不支持该参数，就要确认它默认是否做 L2 norm。否则需要在 wrapper
-   前调用 `l2norm_fwd(q)` 和 `l2norm_fwd(k)`。
+   FlashQLA 如果不支持该参数，就要确认它默认是否做 L2 norm。否则需要在
+   `FlashQLAPrefillKernel` 的 q/k adapter 中调用 `l2norm_fwd(q)` 和
+   `l2norm_fwd(k)`。
 
 4. **dtype**  
    `g` 在 vLLM 中是 float32，`beta` 可能跟随输入 dtype。FlashQLA 若要求特定 dtype，
-   wrapper 要做最小必要转换，并避免破坏最终 state dtype。
+   kernel adapter 要做最小必要转换，并避免破坏最终 state dtype。
 
 5. **varlen batch**  
    `cu_seqlens` 必须和 `non_spec_query_start_loc` 一致。spec decode 混合场景中，
@@ -475,9 +797,9 @@ FlashQLA 接入最容易出错的点：
    prefill 需要 final state 写回 `ssm_state`。如果 `output_final_state=False`
    用于 warmup 或特殊路径，返回协议要和现有 FLA path 对齐。
 
-## 10. 测试方案
+## 11. 测试方案
 
-### 10.1 单元测试：CLI 和配置
+### 11.1 单元测试：CLI 和配置
 
 覆盖：
 
@@ -490,7 +812,7 @@ FlashQLA 接入最容易出错的点：
 - `vllm/engine/arg_utils.py`
 - 现有 engine args 测试文件。
 
-### 10.2 单元测试：backend selection
+### 11.2 单元测试：backend selection
 
 用 monkeypatch 模拟：
 
@@ -506,7 +828,7 @@ RuntimeError: GDN prefill backend 'flashqla' requires flash_qla, CUDA >= 12.8,
 PyTorch >= 2.8, and SM90+.
 ```
 
-### 10.3 kernel 数值测试
+### 11.3 kernel 数值测试
 
 在 H100/H200 上构造 Qwen3.5 典型 shape：
 
@@ -534,7 +856,7 @@ FlashQLA chunk_gated_delta_rule
 - `has_initial_state=True/False`
 - dtype: bf16/fp16
 
-### 10.4 模型级 smoke test
+### 11.4 模型级 smoke test
 
 在支持 FlashQLA 的环境运行：
 
@@ -557,7 +879,7 @@ out = llm.generate(["你好，介绍一下 Gated DeltaNet"], SamplingParams(max_
 实际 API 参数写法需以 vLLM 当前 `LLM` 构造参数为准；核心验证点是
 `additional_config["gdn_prefill_backend"] == "flashqla"`。
 
-### 10.5 性能测试
+### 11.5 性能测试
 
 至少比较：
 
@@ -578,41 +900,57 @@ out = llm.generate(["你好，介绍一下 Gated DeltaNet"], SamplingParams(max_
 - 首次运行，包括 JIT/TileLang 编译。
 - warmup 后稳定运行。
 
-## 11. 可能的代码结构
+## 12. 可能的代码结构
 
-最小改动版本：
+推荐结构化版本：
 
 ```text
 vllm/engine/arg_utils.py
   - gdn_prefill_backend Literal/choices 增加 flashqla
 
+vllm/model_executor/layers/gdn/prefill.py
+  - GDNPrefillInputs
+  - GDNPrefillKernel
+  - TritonFLAPrefillKernel
+  - FlashInferPrefillKernel
+  - FlashQLAPrefillKernel
+  - select_gdn_prefill_kernel()
+
 vllm/model_executor/models/qwen3_next.py
-  - 新增 flashqla_chunk_gated_delta_rule()
-  - 新增 _flashqla_is_available()
-  - ChunkGatedDeltaRule 增加 forward_flashqla()
-  - ChunkGatedDeltaRule.__init__ 增加选择逻辑
+  - ChunkGatedDeltaRule 持有 self.kernel
+  - ChunkGatedDeltaRule.forward() 委托 self.kernel.forward()
+  - Qwen3NextGatedDeltaNet._forward_core() 控制流不变
 ```
 
-如果希望结构更清晰，可以把 wrapper 拆到新文件：
+如果第一版只做最小侵入，也可以先不新建目录，而是在 `qwen3_next.py` 中按同样
+类边界实现：
 
 ```text
-vllm/model_executor/layers/fla/ops/flashqla.py
+class GDNPrefillInputs
+class TritonFLAPrefillKernel
+class FlashInferPrefillKernel
+class FlashQLAPrefillKernel
+def select_gdn_prefill_kernel(...)
 ```
 
-或：
+但不建议长期把 backend 选择、平台探测、layout/gate 语义适配继续堆在
+`Qwen3NextGatedDeltaNet` 模型类里，因为这些逻辑不是模型结构，而是 GDN prefill
+kernel 层的职责。
+
+最终希望源码依赖方向是：
 
 ```text
-vllm/model_executor/layers/gdn/flashqla.py
+Qwen3_5GatedDeltaNet / Qwen3NextGatedDeltaNet
+  -> ChunkGatedDeltaRule
+      -> GDNPrefillKernel interface
+          -> FlashQLAPrefillKernel / FlashInferPrefillKernel / TritonFLAPrefillKernel
 ```
 
-但当前 GDN 相关调用集中在 `qwen3_next.py`，第一版可以先保持局部改动，等多个模型
-复用后再抽象。
-
-## 12. 与现有 attention backend 体系的关系
+## 13. 与现有 attention backend 体系的关系
 
 当前仓库有两套相关但不同的后端体系：
 
-### 12.1 普通 attention backend
+### 13.1 普通 attention backend
 
 文件：
 
@@ -626,7 +964,7 @@ vllm/model_executor/layers/gdn/flashqla.py
 - q/k/v softmax attention
 - FlashAttention/FlashInfer/Triton/FlexAttention
 
-### 12.2 Mamba/GDN attention backend
+### 13.2 Mamba/GDN attention backend
 
 文件：
 
@@ -644,19 +982,19 @@ vllm/model_executor/layers/gdn/flashqla.py
 FlashQLA 属于第二类中的一个 GDN prefill kernel，而不是第一类 full attention
 backend。
 
-## 13. 实施风险和建议
+## 14. 实施风险和建议
 
 | 风险 | 说明 | 建议 |
 | --- | --- | --- |
 | 依赖版本过高 | FlashQLA 要求 CUDA 12.8+、PyTorch 2.8+ | 做 optional import，显式选择不可用时报错 |
 | state layout 不一致 | vLLM 与 FlashQLA 对 `[K, V]` 维度顺序可能不同 | 先写 kernel 对比测试，再接模型 |
-| g 语义不一致 | FLA 和 FlashInfer wrapper 对 `g` 的处理不同 | 用小 shape 比较 output/final_state，明确是否需要 `exp` |
+| g 语义不一致 | FLA 和 FlashInfer 适配层对 `g` 的处理不同 | 用小 shape 比较 output/final_state，明确是否需要 `exp` |
 | JIT 编译耗时 | TileLang 首次运行可能编译 | 复用 `_warmup_prefill_kernels()`，并记录日志 |
 | auto 行为改变 | 默认启用新 kernel 可能影响稳定性 | 第一阶段只支持显式 `flashqla` |
 | decode 覆盖不足 | FlashQLA 公开重点是 prefill | decode 暂不改，保留现有 recurrent update |
 | 非 Qwen3.5 模型误用 | GDN path 也被其他 hybrid 模型复用 | 后端名是 GDN prefill backend，应保证 shape/semantics 通用或加模型限制 |
 
-## 14. 推荐分阶段路线
+## 15. 推荐分阶段路线
 
 ### 阶段 1：显式实验开关
 
@@ -687,7 +1025,7 @@ auto: FlashQLA -> FlashInfer -> Triton/FLA
 - Qwen3.5/Qwen3.6 覆盖充分。
 - 回退逻辑和错误信息清晰。
 
-## 15. 最终落点
+## 16. 最终落点
 
 在 vLLM 0.18.1-Qwen3.5 中，FlashQLA 的最佳落点是：
 
